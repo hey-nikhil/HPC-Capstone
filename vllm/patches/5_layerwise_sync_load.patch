@@ -1,0 +1,134 @@
+--- a/vllm/v1/kv_offload/cpu/gpu_worker.py
++++ b/vllm/v1/kv_offload/cpu/gpu_worker.py
+@@ -48,6 +48,8 @@
+         f.write(line + "\n")
+ 
+ 
++# Layer-wise sync loads (local patch 5). 1 = an expedited load records one event per layer.
++_LAYERWISE = os.environ.get("VLLM_KV_OFFLOAD_LAYERWISE") == "1"
+ _WB_CHUNK_BYTES = int(float(os.environ.get("VLLM_KV_OFFLOAD_WB_CHUNK_MB", "0")) * 1024 * 1024)
+ 
+ 
+@@ -469,6 +471,9 @@
+ 
+         # job_id -> event
+         self._transfer_events: dict[int, torch.Event] = {}
++        self.layerwise = False
++        # job_id -> one event per layer (layerwise loads)
++        self.layer_events: dict[int, list[torch.Event]] = {}
+         # queue of transfers (job_id, stream, event)
+         self._transfers: deque[Transfer] = deque()
+         # list of CUDA streams available for re-use
+@@ -776,7 +781,22 @@
+         try:
+             with current_platform.stream(stream):
+                 start_event.record(stream)
+-                if op_idx > 0:
++                if op_idx > 0 and self.layerwise:
++                    # Descriptors are layer-ordered: copy one layer at a time, one event each.
++                    n_layers = len(self.layer_refs_per_group[0])
++                    per = op_idx // n_layers
++                    assert len(self.layer_refs_per_group) == 1 and per * n_layers == op_idx
++                    events = self.layer_events[job_id] = []
++                    for lo in range(0, op_idx, per):
++                        self._swap_blocks_batch(
++                            src[lo : lo + per],
++                            dst[lo : lo + per],
++                            sizes[lo : lo + per],
++                            is_src_access_order_any=is_src_access_order_any,
++                        )
++                        events.append(torch.Event())
++                        events[-1].record(stream)
++                elif op_idx > 0:
+                     self._swap_blocks_batch(
+                         src,
+                         dst,
+@@ -1074,6 +1094,7 @@
+         self._load_handler = make_handler(gpu_to_cpu=False)
+         # Own stream, so expedited loads do not queue behind regular loads.
+         self._expedited_load_handler = make_handler(gpu_to_cpu=False)
++        self._expedited_load_handler.layerwise = _LAYERWISE
+         if _WB_CHUNK_BYTES > 0:
+             # Write-back scheduling: a pump thread issues the next store piece as soon as the
+             # previous one is done (the engine polls only once per step, up to ~130 ms apart,
+@@ -1132,6 +1153,9 @@
+         handler = self._expedited_load_handler if expedited else self._load_handler
+         return handler.transfer_async(job_id, device_ptrs, src_spec)
+ 
++    def take_layer_events(self, job_id: int):
++        return self._expedited_load_handler.layer_events.pop(job_id, None)
++
+     def get_finished(self) -> list[TransferResult]:
+         if _DBG_PATH:
+             now = time.monotonic()
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
+@@ -62,6 +62,9 @@
+         # job_id -> req_id for in-flight loads (None for sync loads).
+         self._load_jobs: dict[int, ReqId | None] = {}
+         self._failed_recving: set[ReqId] = set()
++        # local patch 5: layer events this forward still has to wait on
++        self._layer_events: list[list[torch.Event]] = []
++        self._layers_left: set[str] = set()
+         self._unsubmitted_store_jobs: list[
+             tuple[int, GPULoadStoreSpec, LoadStoreSpec]
+         ] = []
+@@ -247,7 +250,9 @@
+         if kv_connector_metadata.jobs_to_flush:
+             self.worker.wait(kv_connector_metadata.jobs_to_flush)
+ 
+-    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
++    def start_kv_transfers(
++        self, metadata: OffloadingConnectorMetadata, hooks_run: bool = False
++    ):
+         assert self.worker is not None
+         for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
+             assert isinstance(src_spec, GPULoadStoreSpec)
+@@ -272,9 +277,27 @@
+                 success = self.worker.submit_load(job_id, entry.src_spec, device_ptrs)
+             assert success
+         if sync_job_ids:
+-            self.worker.wait(sync_job_ids)
++            events = [self.worker.take_layer_events(j) for j in sync_job_ids]
++            if hooks_run and all(events):
++                # Each layer's attention waits for its own KV (GPU-side wait).
++                self._layer_events = events
++                names = self.kv_cache_config.kv_cache_groups[0].layer_names
++                assert all(len(e) == len(names) for e in events)
++                self._layer_idx = {name: i for i, name in enumerate(names)}
++                self._layers_left = set(names)
++            else:
++                # Not layerwise, or a FULL graph (hooks never run): block.
++                self.worker.wait(sync_job_ids)
++
++    def wait_for_layer_load(self, layer_name: str) -> None:
++        if layer_name in self._layers_left:
++            for events in self._layer_events:
++                torch.cuda.current_stream().wait_event(events[self._layer_idx[layer_name]])
++            self._layers_left.discard(layer_name)
+ 
+     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
++        assert not self._layers_left, "layer-wise load: a layer never waited"
++        self._layer_events = []
+         for job_id, entry in metadata.store_jobs.items():
+             if not self._is_store_writer:
+                 # Gate before queueing: no _unsubmitted_store_jobs entry.
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
+@@ -126,10 +126,14 @@
+     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
+         assert self.connector_worker is not None
+         assert isinstance(self._connector_metadata, OffloadingConnectorMetadata)
+-        self.connector_worker.start_kv_transfers(self._connector_metadata)
++        # FULL graphs run with a placeholder context (no attn metadata): hooks never fire.
++        self.connector_worker.start_kv_transfers(
++            self._connector_metadata, hooks_run=bool(forward_context.attn_metadata)
++        )
+ 
+     def wait_for_layer_load(self, layer_name: str) -> None:
+-        pass
++        assert self.connector_worker is not None
++        self.connector_worker.wait_for_layer_load(layer_name)
+ 
+     def save_kv_layer(
+         self,

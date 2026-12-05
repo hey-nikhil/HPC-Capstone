@@ -1,0 +1,21 @@
+--- a/vllm/v1/kv_offload/cpu/gpu_worker.py
++++ b/vllm/v1/kv_offload/cpu/gpu_worker.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import functools
++import os
+ import time
+ from collections import deque
+ from collections.abc import Iterator, Sequence
+@@ -791,7 +792,9 @@
+         # successful construction, the worker is the sole owner and releases
+         # it after both transfer directions have stopped.
+         self._mmap_region = mmap_region
+-        pin_memory = PIN_MEMORY
++        # Local patch 1: under WSL2 PIN_MEMORY is False (UVA buffers crash),
++        # but cudaHostRegister + DMA works, so allow pinning only the offload region.
++        pin_memory = PIN_MEMORY or os.environ.get("VLLM_KV_OFFLOAD_PIN_MEMORY") == "1"
+         logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
+         if mmap_region is not None and pin_memory:
+             pin_mmap_region(mmap_region, worker_slot_only=not canonical_layout)

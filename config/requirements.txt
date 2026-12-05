@@ -1,0 +1,5 @@
+# Pinned for the laptop tier (RTX3050, WSL2). Installed via: uv venv --python 3.11 .venv && uv pip install -r env/requirements.txt
+vllm==0.34.0
+pytest==8.4.2
+# vllm pins torch==2.14.0, transformers<5.23.0,>=5.16.1 as transitive deps (resolved by uv automatically)
+matplotlib==3.11.2   # plots only (analysis/plots.py), added 2026-11-22

@@ -1,0 +1,295 @@
+--- a/vllm/v1/kv_offload/cpu/gpu_worker.py
++++ b/vllm/v1/kv_offload/cpu/gpu_worker.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import functools
+ import os
++import threading
+ import time
+ from collections import deque
+ from collections.abc import Iterator, Sequence
+@@ -37,6 +38,18 @@
+ 
+ logger = init_logger(__name__)
+ 
++# Write-back scheduling (local patch 3). 0 = off (stock behaviour).
++# >0 = size in MiB of the pieces a store is issued in; loads in flight hold stores back.
++_DBG_PATH = os.environ.get("VLLM_KV_OFFLOAD_DBG", "")
++
++
++def _dbg(line: str) -> None:
++    with open(_DBG_PATH, "a") as f:
++        f.write(line + "\n")
++
++
++_WB_CHUNK_BYTES = int(float(os.environ.get("VLLM_KV_OFFLOAD_WB_CHUNK_MB", "0")) * 1024 * 1024)
++
+ 
+ def _clear_pending_device_error() -> None:
+     """Clear the error a failed copy left pending for the next kernel launch."""
+@@ -88,6 +101,19 @@
+     batch_dst: torch.Tensor
+     batch_sizes: torch.Tensor
+     failed: bool = False
++    # Write-back scheduling (local patch 3): a deferred store is issued
++    # to the copy engine in pieces by pump(), so a reload never waits behind
++    # more than one piece. n_ops/cursor index into batch_src/dst/sizes.
++    deferred: bool = False
++    n_ops: int = 0
++    cursor: int = 0
++    cum_bytes: "np.ndarray | None" = None
++    piece_event: "torch.Event | None" = None
++    src_order_any: bool = False
++    # Debug timing (env VLLM_KV_OFFLOAD_DBG=<file>): marker on the compute stream at submit
++    marker: "torch.Event | None" = None
++    t_submit: float = 0.0
++    t_first: float = 0.0
+ 
+ 
+ class _HostToDeviceMap(NamedTuple):
+@@ -704,6 +730,11 @@
+         # the step that allocates it for the load and cannot retract zeroing
+         # shipped in an earlier step for a since-reallocated block; with async
+         # scheduling nothing else orders that zeroing against this copy.
++        marker = None
++        if _DBG_PATH:
++            marker = torch.Event(enable_timing=True)
++            marker.record(current_platform.current_stream())
++        t_submit = time.monotonic()
+         stream.wait_stream(current_platform.current_stream())
+         if self._transfers:
+             last_transfer: Transfer = self._transfers[-1]
+@@ -717,6 +748,31 @@
+         # writing; we must keep STREAM ordering so source reads are gated
+         # by the transfer stream's wait_stream(compute) barrier.
+         is_src_access_order_any = not self.gpu_to_cpu
++        if self.gpu_to_cpu and _WB_CHUNK_BYTES > 0 and op_idx > 0:
++            # Write-back scheduling: do not enqueue the whole store now. The
++            # copy engine is FIFO and single, so a store enqueued here would
++            # delay every reload that arrives while it runs. pump() issues it
++            # in pieces and holds back while a reload is in flight.
++            self._transfer_events[job_id] = end_event
++            self._transfers.append(
++                Transfer(
++                    job_id=job_id,
++                    stream=stream,
++                    start_event=start_event,
++                    end_event=end_event,
++                    num_bytes=num_transfer_bytes,
++                    batch_src=batch_src,
++                    batch_dst=batch_dst,
++                    batch_sizes=batch_sizes,
++                    deferred=True,
++                    n_ops=op_idx,
++                    cum_bytes=np.cumsum(all_sizes[:op_idx], dtype=np.int64),
++                    src_order_any=is_src_access_order_any,
++                    marker=marker,
++                    t_submit=t_submit,
++                )
++            )
++            return True
+         try:
+             with current_platform.stream(stream):
+                 start_event.record(stream)
+@@ -763,16 +819,80 @@
+                 batch_src=batch_src,
+                 batch_dst=batch_dst,
+                 batch_sizes=batch_sizes,
++                marker=marker,
++                t_submit=t_submit,
++                t_first=t_submit,
+             )
+         )
+ 
+         # success
+         return True
+ 
++    def _issue_piece(self, t: Transfer) -> None:
++        """Enqueue the next piece (about _WB_CHUNK_BYTES) of a deferred store."""
++        t_p0 = time.monotonic()
++        lo = t.cursor
++        base = int(t.cum_bytes[lo - 1]) if lo > 0 else 0
++        hi = int(np.searchsorted(t.cum_bytes, base + _WB_CHUNK_BYTES, side="left")) + 1
++        hi = min(max(hi, lo + 1), t.n_ops)
++        last = hi >= t.n_ops
++        try:
++            with current_platform.stream(t.stream):
++                if lo == 0:
++                    t.t_first = time.monotonic()
++                    t.start_event.record(t.stream)
++                self._swap_blocks_batch(
++                    t.batch_src[lo:hi],
++                    t.batch_dst[lo:hi],
++                    t.batch_sizes[lo:hi],
++                    is_src_access_order_any=t.src_order_any,
++                )
++                if last:
++                    t.end_event.record(t.stream)
++                else:
++                    if t.piece_event is None:
++                        t.piece_event = torch.Event(enable_timing=False)
++                    t.piece_event.record(t.stream)
++        except RuntimeError:
++            _clear_pending_device_error()
++            logger.exception("KV offload store piece failed for job %d", t.job_id)
++            t.failed = True
++            t.end_event.record(t.stream)
++            last = True
++        t.cursor = hi
++        if _DBG_PATH:
++            _dbg("piece job=%d ops=%d-%d t_issue=%.4f issue_ms=%.2f hold_polls=%d"
++                 % (t.job_id, lo, hi, t_p0, (time.monotonic() - t_p0) * 1e3, 0))
++        if last:
++            t.deferred = False
++            t.piece_event = None
++
++    def pump(self, hold: bool = False, force: bool = False) -> None:
++        """Advance deferred stores by one piece (or all pieces if force).
++
++        hold: a reload is in flight, so issue nothing (it owns the copy engine).
++        A piece is issued only when the previous piece has finished, so a reload
++        submitted meanwhile waits at most one piece (_WB_CHUNK_BYTES / ~6.6 GB/s).
++        """
++        for t in self._transfers:
++            if not t.deferred:
++                continue
++            while t.deferred:
++                if not force:
++                    if hold:
++                        return
++                    if t.piece_event is not None and not t.piece_event.query():
++                        return
++                self._issue_piece(t)
++                if not force:
++                    return
++
+     def get_finished(self) -> list[TransferResult]:
+         results: list[TransferResult] = []
+         while self._transfers:
+             transfer = self._transfers[0]
++            if transfer.deferred:
++                break  # not fully issued yet; its end_event is not recorded
+             try:
+                 if not transfer.end_event.query():
+                     break
+@@ -794,6 +914,23 @@
+                 results.append(TransferResult(job_id=transfer.job_id, success=False))
+                 continue
+ 
++            if _DBG_PATH and transfer.marker is not None and not transfer.failed:
++                # start_delay: compute-stream marker at submit -> copy start (GPU clock);
++                # gpu_ms: copy start -> end; t_*: host monotonic seconds
++                _dbg(
++                    "%s job=%d MB=%.1f t_submit=%.4f t_first=%.4f t_seen=%.4f "
++                    "start_delay_ms=%.2f gpu_ms=%.2f"
++                    % (
++                        "store" if self.gpu_to_cpu else "load",
++                        transfer.job_id,
++                        transfer.num_bytes / 1e6,
++                        transfer.t_submit,
++                        transfer.t_first,
++                        time.monotonic(),
++                        transfer.marker.elapsed_time(transfer.start_event),
++                        transfer_time * 1e3,
++                    )
++                )
+             self._transfers.popleft()
+             self._transfer_events.pop(transfer.job_id, None)
+             if transfer.failed:
+@@ -817,6 +954,7 @@
+         return results
+ 
+     def wait(self, job_ids: set[int]):
++        self.pump(force=True)  # an unissued store has no end_event to wait on
+         for job_id in job_ids:
+             event = self._transfer_events.get(job_id)
+             if event is not None:
+@@ -832,6 +970,7 @@
+     def shutdown(self) -> None:
+         """Drain this direction and release its transfer-side resources."""
+         sync_error: Exception | None = None
++        self.pump(force=True)
+         while self._transfers:
+             transfer = self._transfers[0]
+             try:
+@@ -935,13 +1074,51 @@
+         self._load_handler = make_handler(gpu_to_cpu=False)
+         # Own stream, so expedited loads do not queue behind regular loads.
+         self._expedited_load_handler = make_handler(gpu_to_cpu=False)
++        if _WB_CHUNK_BYTES > 0:
++            # Write-back scheduling: a pump thread issues the next store piece as soon as the
++            # previous one is done (the engine polls only once per step, up to ~130 ms apart,
++            # which made stores lag). One lock serialises it with the engine thread.
++            self._wb_lock = threading.RLock()
++            self._wb_stop = threading.Event()
++            for name in ("submit_store", "submit_load", "get_finished", "wait"):
++                setattr(self, name, self._wb_locked(getattr(self, name)))
++            self._wb_shutdown = self._wb_locked(self.shutdown)
++            self.shutdown = self._wb_stop_and_shutdown
++            self._wb_thread = threading.Thread(target=self._wb_loop, daemon=True, name="kv-wb-pump")
++            self._wb_thread.start()
++
++    def _wb_locked(self, fn):
++        def locked(*a, **k):
++            with self._wb_lock:
++                return fn(*a, **k)
++        return locked
++
++    def _wb_loop(self) -> None:
++        while not self._wb_stop.wait(0.0005):
++            with self._wb_lock:
++                self._store_handler.pump(hold=self._loads_busy())
++
++    def _wb_stop_and_shutdown(self) -> None:
++        self._wb_stop.set()
++        self._wb_thread.join(timeout=2)
++        self._wb_shutdown()
+ 
+     def submit_store(
+         self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+     ) -> bool:
+         """Async GPU -> CPU."""
+         assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
+-        return self._store_handler.transfer_async(job_id, device_ptrs, dst_spec)
++        ok = self._store_handler.transfer_async(job_id, device_ptrs, dst_spec)
++        self._store_handler.pump(hold=self._loads_busy())
++        return ok
++
++    def _loads_busy(self) -> bool:
++        # a load counts only until its copy has finished (the engine may not poll for ~100 ms)
++        for h in (self._load_handler, self._expedited_load_handler):
++            for t in h._transfers:
++                if t.failed or not t.end_event.query():
++                    return True
++        return False
+ 
+     def submit_load(
+         self,
+@@ -956,11 +1133,22 @@
+         return handler.transfer_async(job_id, device_ptrs, src_spec)
+ 
+     def get_finished(self) -> list[TransferResult]:
+-        return (
+-            self._store_handler.get_finished()
+-            + self._load_handler.get_finished()
+-            + self._expedited_load_handler.get_finished()
+-        )
++        if _DBG_PATH:
++            now = time.monotonic()
++            gaps = getattr(self, "_dbg_gaps", None)
++            if gaps is None:
++                gaps = self._dbg_gaps = []
++                self._dbg_last = now
++            gaps.append((now - self._dbg_last) * 1e3)
++            self._dbg_last = now
++            if len(gaps) >= 500:
++                g = sorted(gaps)
++                _dbg("poll_gaps n=%d p50_ms=%.2f p90_ms=%.2f max_ms=%.1f" % (len(g), g[len(g) // 2], g[int(.9 * len(g))], g[-1]))
++                gaps.clear()
++        stores = self._store_handler.get_finished()
++        loads = self._load_handler.get_finished() + self._expedited_load_handler.get_finished()
++        self._store_handler.pump(hold=self._loads_busy())
++        return stores + loads
+ 
+     def wait(self, job_ids: set[int]) -> None:
+         self._store_handler.wait(job_ids)

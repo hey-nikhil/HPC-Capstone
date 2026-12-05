@@ -1,0 +1,284 @@
+diff --git a/tests/v1/kv_offload/test_host_registered_device_ptrs.py b/tests/v1/kv_offload/test_host_registered_device_ptrs.py
+new file mode 100644
+index 000000000000..272f49fcd2ba
+--- /dev/null
++++ b/tests/v1/kv_offload/test_host_registered_device_ptrs.py
+@@ -0,0 +1,124 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""CPU KV offload must pass the device address of cudaHostRegister'ed host
++memory to batched copies. On NVIDIA vGPU and WSL2 it differs from the host
++address; cuMemcpyBatchAsync and the Triton swap kernel fault on the host one.
++
++cudaPointerGetAttributes is faked, so these tests need no GPU.
++"""
++
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++import torch
++
++cudart = pytest.importorskip("cuda.bindings.runtime")
++
++from vllm.v1.kv_offload.cpu import gpu_worker  # noqa: E402
++from vllm.v1.simple_kv_offload import cuda_mem_ops  # noqa: E402
++
++# Device mappings sit far below host mmap addresses on vGPU and WSL2, so the
++# translation must not wrap around.
++DEVICE_BASE = 0x1_0026_000_000
++PAGE = 64
++
++
++def _registered(host_base: int, chunk_bytes: int, device_bases: list[int]):
++    def fake(ptr):
++        off = int(ptr) - host_base
++        k = off // chunk_bytes
++        attr = SimpleNamespace(
++            type=cudart.cudaMemoryType.cudaMemoryTypeHost,
++            devicePointer=device_bases[k] + off - k * chunk_bytes,
++        )
++        return cudart.cudaError_t.cudaSuccess, attr
++
++    return fake
++
++
++def _unregistered(ptr):
++    attr = SimpleNamespace(
++        type=cudart.cudaMemoryType.cudaMemoryTypeUnregistered, devicePointer=0
++    )
++    return cudart.cudaError_t.cudaSuccess, attr
++
++
++@pytest.fixture(autouse=True)
++def _cuda_platform(monkeypatch):
++    monkeypatch.setattr(gpu_worker.current_platform, "is_cuda", lambda: True)
++    gpu_worker._host_to_device_maps.clear()
++    yield
++    gpu_worker._host_to_device_maps.clear()
++
++
++def test_offload_ptrs_use_device_address(monkeypatch):
++    cpu = torch.zeros((8, PAGE), dtype=torch.int8)
++    monkeypatch.setattr(
++        cudart,
++        "cudaPointerGetAttributes",
++        _registered(cpu.data_ptr(), 1 << 40, [DEVICE_BASE]),
++    )
++    ids = np.array([0, 3, 7], dtype=np.int64)
++    out = np.empty(3, dtype=np.int64)
++    gpu_worker.compute_sub_block_ptrs(ids, 1, out, cpu)
++    assert out.view(np.uint64).tolist() == [DEVICE_BASE + i * PAGE for i in ids]
++
++
++def test_offload_ptrs_per_registered_chunk(monkeypatch):
++    # Two registrations of four rows each, mapped to unrelated device ranges.
++    monkeypatch.setattr(gpu_worker, "MAX_HOST_REGISTER_CHUNK_BYTES", 4 * PAGE)
++    cpu = torch.zeros((8, PAGE), dtype=torch.int8)
++    bases = [DEVICE_BASE, DEVICE_BASE + (1 << 30)]
++    monkeypatch.setattr(
++        cudart,
++        "cudaPointerGetAttributes",
++        _registered(cpu.data_ptr(), 4 * PAGE, bases),
++    )
++    ids = np.array([1, 5], dtype=np.int64)
++    out = np.empty(4, dtype=np.uint64)
++    gpu_worker.compute_sub_block_ptrs(ids, 2, out, cpu)
++    half = PAGE // 2
++    assert out.tolist() == [
++        bases[0] + PAGE,
++        bases[0] + PAGE + half,
++        bases[1] + PAGE,
++        bases[1] + PAGE + half,
++    ]
++
++
++def test_offload_ptrs_unchanged_for_pageable_memory(monkeypatch):
++    cpu = torch.zeros((8, PAGE), dtype=torch.int8)
++    monkeypatch.setattr(cudart, "cudaPointerGetAttributes", _unregistered)
++    ids = np.array([2, 6], dtype=np.int64)
++    out = np.empty(2, dtype=np.int64)
++    gpu_worker.compute_sub_block_ptrs(ids, 1, out, cpu)
++    assert out.tolist() == [cpu.data_ptr() + i * PAGE for i in ids]
++
++
++def test_offload_ptrs_unchanged_when_addresses_match(monkeypatch):
++    cpu = torch.zeros((8, PAGE), dtype=torch.int8)
++    monkeypatch.setattr(
++        cudart,
++        "cudaPointerGetAttributes",
++        _registered(cpu.data_ptr(), 1 << 40, [cpu.data_ptr()]),
++    )
++    ids = np.array([1, 4], dtype=np.int64)
++    out = np.empty(2, dtype=np.int64)
++    gpu_worker.compute_sub_block_ptrs(ids, 1, out, cpu)
++    assert out.tolist() == [cpu.data_ptr() + i * PAGE for i in ids]
++    assert list(gpu_worker._host_to_device_maps.values()) == [None]
++
++
++def test_simple_offload_copy_ptr(monkeypatch):
++    cpu = torch.zeros(16, dtype=torch.int8)
++    monkeypatch.setattr(
++        cudart,
++        "cudaPointerGetAttributes",
++        _registered(cpu.data_ptr(), 1 << 40, [DEVICE_BASE]),
++    )
++    assert cuda_mem_ops._copy_ptr(cpu) == DEVICE_BASE
++    assert cuda_mem_ops._copy_ptr(cpu[4:]) == DEVICE_BASE + 4
++
++    monkeypatch.setattr(cudart, "cudaPointerGetAttributes", _unregistered)
++    assert cuda_mem_ops._copy_ptr(cpu) == cpu.data_ptr()
+diff --git a/vllm/v1/kv_offload/cpu/gpu_worker.py b/vllm/v1/kv_offload/cpu/gpu_worker.py
+index 0f53177df6a2..ec2c7522a824 100644
+--- a/vllm/v1/kv_offload/cpu/gpu_worker.py
++++ b/vllm/v1/kv_offload/cpu/gpu_worker.py
+@@ -89,6 +89,89 @@ class Transfer:
+     failed: bool = False
+ 
+ 
++class _HostToDeviceMap(NamedTuple):
++    host_base: np.uint64
++    chunk_bytes: np.uint64
++    device_bases: np.ndarray  # uint64 device address of each registered chunk
++
++
++# Keyed by (data_ptr, row stride in bytes, rows); None means no translation.
++_host_to_device_maps: dict[tuple[int, int, int], _HostToDeviceMap | None] = {}
++
++
++def _host_to_device_map(tensor: torch.Tensor) -> _HostToDeviceMap | None:
++    """Device-address view of a host-registered CPU tensor, if it differs.
++
++    Host memory pinned with cudaHostRegister can be mapped at a device
++    address that differs from its host address (NVIDIA vGPU, WSL2).
++    cudaMemcpyAsync translates such addresses itself, but cuMemcpyBatchAsync
++    and kernels that dereference the pointer (the Triton swap kernel) need
++    the device address. On bare-metal Linux the two are equal and this
++    returns None.
++
++    pin_mmap_region registers the region in row-aligned chunks of
++    MAX_HOST_REGISTER_CHUNK_BYTES, and each chunk may get its own device
++    mapping, so the map keeps one device base per chunk.
++    """
++    if tensor.device.type != "cpu" or not current_platform.is_cuda():
++        return None
++    host_base = tensor.data_ptr()
++    row_stride = tensor.stride(0) * tensor.element_size()
++    num_rows = tensor.shape[0]
++    key = (host_base, row_stride, num_rows)
++    if key in _host_to_device_maps:
++        return _host_to_device_maps[key]
++
++    from cuda.bindings import runtime as cudart
++
++    rows_per_chunk = max(MAX_HOST_REGISTER_CHUNK_BYTES // row_stride, 1)
++    chunk_bytes = rows_per_chunk * row_stride
++    num_chunks = max(-(-num_rows // rows_per_chunk), 1)
++    device_bases: list[int] = []
++    for k in range(num_chunks):
++        err, attr = cudart.cudaPointerGetAttributes(host_base + k * chunk_bytes)
++        if (
++            err != cudart.cudaError_t.cudaSuccess
++            or attr.type != cudart.cudaMemoryType.cudaMemoryTypeHost
++            or not attr.devicePointer
++        ):
++            # Not registered (pageable): the copy APIs take the host address.
++            if err != cudart.cudaError_t.cudaSuccess:
++                cudart.cudaGetLastError()
++            device_bases = []
++            break
++        device_bases.append(int(attr.devicePointer))
++
++    result = None
++    if any(dev != host_base + k * chunk_bytes for k, dev in enumerate(device_bases)):
++        logger.info_once(
++            "Host-registered CPU KV memory is mapped at device addresses that "
++            "differ from its host addresses (e.g. NVIDIA vGPU, WSL2); "
++            "translating CPU-side copy pointers."
++        )
++        result = _HostToDeviceMap(
++            host_base=np.uint64(host_base),
++            chunk_bytes=np.uint64(chunk_bytes),
++            device_bases=np.array(device_bases, dtype=np.uint64),
++        )
++    _host_to_device_maps[key] = result
++    return result
++
++
++def _translate_to_device(tensor: torch.Tensor, ptrs: np.ndarray) -> None:
++    """Rewrite host pointers into ``tensor`` as device pointers, in place."""
++    mapping = _host_to_device_map(tensor)
++    if mapping is None:
++        return
++    # Work on offsets from the tensor base so that no step wraps around,
++    # even when the device address is below the host address.
++    p = ptrs.view(np.uint64)
++    p -= mapping.host_base
++    chunk = p // mapping.chunk_bytes
++    p -= chunk * mapping.chunk_bytes
++    p += mapping.device_bases[chunk]
++
++
+ def compute_sub_block_ptrs(
+     block_ids: np.ndarray,
+     blocks_per_chunk: int,
+@@ -124,6 +207,7 @@ def compute_sub_block_ptrs(
+     if blocks_per_chunk == 1:
+         # Fast path: 1:1 mapping, no sub-block expansion needed.
+         output[:] = base_ptr + block_ids.astype(np.uint64)[:num_sub_blocks] * row_stride
++        _translate_to_device(tensor, output)
+         return
+ 
+     # Vectorized expansion for blocks_per_chunk > 1.
+@@ -137,6 +221,7 @@ def compute_sub_block_ptrs(
+     # Flatten and apply skip_count / truncation
+     flat = all_ptrs.ravel()
+     output[:] = flat[skip_count : skip_count + num_sub_blocks]
++    _translate_to_device(tensor, output)
+ 
+ 
+ class CopyPlan(NamedTuple):
+diff --git a/vllm/v1/simple_kv_offload/cuda_mem_ops.py b/vllm/v1/simple_kv_offload/cuda_mem_ops.py
+index dc430db18b4e..24d809d9a2d5 100644
+--- a/vllm/v1/simple_kv_offload/cuda_mem_ops.py
++++ b/vllm/v1/simple_kv_offload/cuda_mem_ops.py
+@@ -196,6 +196,28 @@ class BatchMemcpyParams(NamedTuple):
+     stream_handle: int  # raw cudaStream_t / CUstream
+ 
+ 
++def _copy_ptr(tensor: torch.Tensor) -> int:
++    """Address of ``tensor`` to pass to cuMemcpyBatchAsync.
++
++    Host memory pinned with cudaHostRegister can be mapped at a device
++    address that differs from its host address (NVIDIA vGPU, WSL2).
++    cudaMemcpyAsync translates such addresses itself; cuMemcpyBatchAsync
++    needs the device address. On bare-metal Linux the two are equal.
++    """
++    ptr = tensor.data_ptr()
++    if tensor.device.type != "cpu" or not current_platform.is_cuda():
++        return ptr
++    from cuda.bindings import runtime as cudart
++
++    err, attr = cudart.cudaPointerGetAttributes(ptr)
++    if err != cudart.cudaError_t.cudaSuccess:
++        cudart.cudaGetLastError()
++        return ptr
++    if attr.type == cudart.cudaMemoryType.cudaMemoryTypeHost and attr.devicePointer:
++        return int(attr.devicePointer)
++    return ptr
++
++
+ def build_params(
+     src_caches: dict[str, torch.Tensor],
+     dst_caches: dict[str, torch.Tensor],
+@@ -215,8 +237,8 @@ def build_params(
+     for s, d in zip(src_tensors, dst_tensors):
+         s_bpb = s.stride(0) * s.element_size()
+         assert s_bpb == d.stride(0) * d.element_size()
+-        src_bases.append(s.data_ptr())
+-        dst_bases.append(d.data_ptr())
++        src_bases.append(_copy_ptr(s))
++        dst_bases.append(_copy_ptr(d))
+         bpb.append(s_bpb)
+ 
+     attrs = _CUmemcpyAttributes(

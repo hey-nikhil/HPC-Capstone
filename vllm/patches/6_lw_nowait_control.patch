@@ -1,0 +1,21 @@
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
+@@ -5,6 +5,9 @@
+ 
+ import torch
+ 
++import os
++_LW_NOWAIT = os.environ.get("VLLM_KV_OFFLOAD_LW_NOWAIT") == "1"   # local patch 6 (test only)
++
+ from vllm.config import VllmConfig
+ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+     derive_canonical_mappings,
+@@ -292,6 +295,8 @@
+     def wait_for_layer_load(self, layer_name: str) -> None:
+         if layer_name in self._layers_left:
+             for events in self._layer_events:
++                if _LW_NOWAIT:  # patch 6: negative control only, the attention may read KV before it arrives
++                    break
+                 torch.cuda.current_stream().wait_event(events[self._layer_idx[layer_name]])
+             self._layers_left.discard(layer_name)
+ 

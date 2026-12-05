@@ -1,0 +1,51 @@
+--- /tmp/claude-1000/-home-nikhil-HPC-Project/f29643be-57b9-49de-961d-4e3ec671760c/scratchpad/adapter_orig.py	2026-11-25 09:25:41.263373468 +0000
++++ lmcache/integration/vllm/vllm_v1_adapter.py	2026-11-25 09:37:37.166343707 +0000
+@@ -749,7 +749,13 @@
+         # TODO(chunxiaozheng): `_init_kv_caches_from_forward_context` is
+         #  not called, we should consider removing it.
+         assert len(self.kv_caches) == 0 and len(kv_caches) > 0
+-        self.kv_caches = kv_caches
++        # vLLM 0.34 packs K,V as [NB,NH,BS,2*HD], a permuted view whose memory is [NB,BS,NH,2*HD]: each token's
++        # bytes are contiguous, so view it as [NB,BS,NH*2*HD] (MLA-like) for the kernels. Must not copy.
++        self.kv_caches = {}
++        for k, v in kv_caches.items():
++            w = v.permute(0, 2, 1, 3).flatten(2)
++            assert w.data_ptr() == v.data_ptr(), "KV view was copied"
++            self.kv_caches[k] = w
+         self._manager.post_init()
+ 
+     @_lmcache_nvtx_annotate
+@@ -1765,12 +1771,8 @@
+                 # Old version with resumed_from_preemption
+                 preempted = cached_reqs.resumed_from_preemption[i]
+             else:
+-                # This case should not be reached with supported vLLM versions.
+-                # Raising an error is safer than assuming not preempted.
+-                raise AttributeError(
+-                    f"Unable to determine preemption status for request {req_id}. "
+-                    f"This might be due to an unsupported vLLM version."
+-                )
++                # vLLM 0.34: resumed requests come in scheduled_new_reqs, never here.
++                preempted = False
+             if preempted:
+                 assert load_spec is not None, (
+                     f"Request {req_id} is preempted but was not given a load spec"
+--- /tmp/claude-1000/-home-nikhil-HPC-Project/f29643be-57b9-49de-961d-4e3ec671760c/scratchpad/sf_orig.py	2026-11-25 09:31:26.096595569 +0000
++++ lmcache/integration/vllm/vllm_service_factory.py	2026-11-25 09:31:26.112481106 +0000
+@@ -91,7 +91,7 @@
+             cache_config.cache_dtype, model_config.dtype
+         )
+ 
+-        use_mla = mla_enabled(model_config)
++        use_mla = True  # packed K,V handled as one tensor per token (see register_kv_caches)
+         validate_mla_config(self.lmcache_config, use_mla)
+ 
+         num_layer = model_config.get_num_layers(parallel_config)
+@@ -100,6 +100,7 @@
+         chunk_size = self.lmcache_config.chunk_size
+         num_kv_head = model_config.get_num_kv_heads(parallel_config)
+         head_size = model_config.get_head_size()
++        num_kv_head, head_size = 1, 2 * num_kv_head * head_size
+         kv_shape = (
+             num_layer,
+             1 if use_mla else 2,

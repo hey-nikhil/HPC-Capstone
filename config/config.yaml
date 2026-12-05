@@ -1,0 +1,107 @@
+# config.yaml: every setting of the project. Change the model, machine or experiment here, then run run/run_all.sh.
+# New model or machine: copy this file, change `tag` (results go to results/<tag>/, so nothing is overwritten), and run
+#   CONFIG=config/my_config.yaml bash run/run_all.sh <step>
+# Relative paths start at the repository root (the folder that holds config/).  [M] = must change with the model, [G] = with the machine.
+
+tag: mha                                   # [M][G] results/<tag>/ and figures/<tag>/
+
+paths:
+  venv: ../.venv                           # vLLM environment (created by the setup step)
+  aiperf_venv: ../.venv-aiperf             # aiperf lives apart, so it cannot change vLLM's pinned packages
+  data: dataset/data                       # KV-Bench v1 (v1/ + sources/), frozen; generators in dataset/generators. Token counts are exact for the Qwen1.5/2.5 tokenizer only
+  cuda_bin: /usr/local/cuda/bin            # [G] nsys, ncu, nvcc
+
+model:
+  id: Qwen/Qwen1.5-0.5B-Chat               # [M] Hugging Face id
+  config: config/model_configs/qwen15_05b.json   # [M] the model's config.json; KV bytes/token, FLOPs and weights come from it
+  name: Qwen1.5-0.5B (MHA)                 # [M] used in figure titles
+  max_len: 4096                            # vLLM --max-model-len (dataset maximum)
+
+machine:
+  name: RTX 3050 Laptop 4 GB, PCIe 3.0 x8, WSL2     # [G] used in figure titles
+  cpu_name: Ryzen 7 4800H                  # [G]
+  cpu_cores: 8                             # [G] physical cores (marks SMT in the OpenMP figure)
+  omp_max_threads: 16                      # [G] host_bw tests 1..this many threads
+  vram_gib: 4.0                            # [G]
+  mem_bw_gb_s: 185.9                       # [G] measured GPU read bandwidth (ceilings.csv)
+  min_free_gpu_mib: 2600                   # [G] standalone GPU steps refuse to start below this
+
+server:                                    # vLLM 0.34.0
+  port: 8000
+  cores: 0-7                               # [G] taskset for the server
+  gpu_util: 0.78                           # [G] --gpu-memory-utilization (0.80 refused: desktop holds ~0.8 GiB)
+  kv_cache_memory_bytes: 1473951847        # [M][G] --kv-cache-memory-bytes. Empty = vLLM default; then copy vLLM's
+                                           #   "fit into requested memory" value from the log here and delete pool.txt
+  kv_block_tokens: 64                      # vLLM's resolved default; used by the cache model only
+  extra: ""                                # more vllm flags
+
+client:
+  cores: 8-11                              # [G] taskset for aiperf
+  seed: 766
+
+offload:
+  tier_gib: 4                              # --kv-offloading-size, native backend, in /dev/shm
+  pin_memory: 1                            # pinned runs: VLLM_KV_OFFLOAD_PIN_MEMORY (needs vllm/patches 1+2 under WSL2)
+
+hardware:                                  # standalone benchmarks, no server
+  trials: 5                                # timed trials per point, after warm-up
+  warmup_seconds: 180                      # canary before the first measurement (steady temperature)
+  under_load_seconds: 600                  # canary running beside the PCIe test
+  ceiling_runs: 3
+  gather_blocks: [4096, 16384, 65536, 196608, 524288, 1572864, 2097152]  # bytes; 1572864 = 16 MHA tokens, 196608 = 16 GQA
+  gather_labels: [idle, run3]              # one block-gather run per label
+  prefix_lengths: [128, 256, 512, 1024, 2048, 4096]  # tokens: prefill and reload probe
+  decode_batches: [1, 2, 4, 8, 16, 32]
+  decode_contexts: [512, 2048]
+  reload_blocks: [16, 64, 256]             # tokens per copy in the reload probe
+  hf_repeats: 3
+
+predict:                                   # inputs of the predictions, from the hardware steps
+  file: analysis/predictions.md            # [M][G] hand-written predictions; frozen (copy + sha256) before the serving runs
+  B_gb_s: 6.68                             # pinned copy bandwidth (reload_probe fit)
+  R_tok_s: 12328                           # prefill rate (prefill_graph.csv)
+  decode_step_ms: 7.63                     # [M][G] one graph decode step, batch 1 (decode_graph.csv): smallest-n point of the cache model
+  T0_ms: [1, 5, 20]                        # engine fixed cost per reload: unknown before the run, so a range
+  T0_single_ms: 5
+  overhead_gib: [0.5, 0.75, 1.0]           # non-KV GPU memory: range of pool sizes
+  overhead_central_gib: 0.75
+  pool_tokens: [14592, 17323, 20053]       # predicted pools for the first cache model run
+  blocks: [64, 16]
+  tier_gib: [4, 8]
+  measured_pinned: {B_gb_s: 6.8, T0_ms: 43}        # reload_fit.csv of the pinned runs, for the isolation prediction
+  measured_pageable: {B_gb_s: 2.42, T0_ms: 24.4}   # same, pageable
+
+experiments:
+  repeats: 3                               # rep0..rep2 and r1..r3
+  rate: 2.9                                # [M][G] requests/s = 0.65 x the knee of the load curve (4.5 req/s here)
+  ref: {trace: lat-p, rate: 1, slice: "500:550"}   # reference point at the start and end of every session
+  load_curve: ["0.5:0:100", "1:100:200", "2:200:300", "3:300:400", "4:400:500", "4.4:100:200", "5:0:100", "6:500:600"]  # [M][G] rate:from:to
+  load_curve_decode: {rate: 4, slice: "0:100"}     # lat-d trace
+  slo_ms: 1500                             # p99 TTFT
+  sharing_traces: [share-f00, share-f50, share-f95, lec]
+  pressure_traces: [press-k002, press-k004, press-k008, press-k016, press-k032, press-k064, press-zipf-k064, press-cyc-k008, press-cyc-k016, press-cyc-k064]
+  isolation_traces: [iso-t01, iso-t04, iso-t16]
+  isolation_pageable_traces: [iso-t16]
+  isolation_discard: 100                   # first requests only fill the cache
+
+folders:                                   # folder names under results/<tag>/
+  pcie: pcie
+  block_gather: block_gather
+  host_memory: host_memory
+  prefill_decode: prefill_decode
+  reload_probe: reload_probe
+  hf_baseline: hf_baseline
+  smoke: serving/rep0/smoke
+  serving: serving                          # holds rep0..repN, each with the next three
+  load_curve: load_curve
+  prefix_sharing: prefix_sharing
+  cache_pressure: cache_pressure
+  reload: reload                             # holds the next three, each with suffix _r1.._rN
+  reload_recompute: reload_notier
+  reload_pageable: reload_tier4
+  reload_pinned: reload_tier4_pr61054
+  isolation: isolation                        # holds rep0..repN, each with the next three
+  isolation_no_tier: no_tier
+  isolation_pinned: pinned_tier
+  isolation_pageable: pageable_tier
+  ttft_study: floor
